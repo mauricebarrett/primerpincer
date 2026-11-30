@@ -23,24 +23,19 @@ fn decompress_file(path: &Path) -> String {
 
 fn parse_fastq_map(content: &str) -> BTreeMap<String, (String, String)> {
     let lines: Vec<&str> = content.lines().collect();
-    assert_eq!(
-        lines.len() % 4,
-        0,
+    let (chunks, remainder) = lines.as_chunks::<4>();
+    assert!(
+        remainder.is_empty(),
         "FASTQ line count must be divisible by 4"
     );
     let mut map = BTreeMap::new();
-    for chunk in lines.chunks_exact(4) {
-        assert!(chunk[0].starts_with('@'), "missing @ header: {}", chunk[0]);
-        assert_eq!(chunk[2], "+", "invalid separator: {}", chunk[2]);
-        assert_eq!(
-            chunk[1].len(),
-            chunk[3].len(),
-            "seq/qual len mismatch on {}",
-            chunk[0]
-        );
+    for [header, seq, sep, qual] in chunks {
+        assert!(header.starts_with('@'), "missing @ header: {header}");
+        assert_eq!(*sep, "+", "invalid separator: {sep}");
+        assert_eq!(seq.len(), qual.len(), "seq/qual len mismatch on {header}");
         map.insert(
-            chunk[0].to_string(),
-            (chunk[1].to_string(), chunk[3].to_string()),
+            (*header).to_string(),
+            ((*seq).to_string(), (*qual).to_string()),
         );
     }
     map
