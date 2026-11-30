@@ -43,12 +43,11 @@ repos:
         name: Check line endings
         args: ['--fix=lf']
 
-  # Local hooks (using tools installed on system)
+  # Conventional Commits check (matches CI commitizen check)
   - repo: local
     hooks:
-      - id: cocogitto-verify
-        name: Cocogitto commit message check
-        entry: cog verify
+      - id: commitizen-check
+        name: Commitizen commit message check
+        entry: cz check --commit-msg-file
         language: system
         stages: [commit-msg]
-        args: ['--file']

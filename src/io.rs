@@ -1,145 +1,159 @@
-use crate::amplicon_processor::AmpliconRecordProcessor;
-use crate::compression::OutputCompression;
-use crate::preparing_input::{ExpandedPrimerSet, MyersPatternSet, PrimerSet};
-use crate::search_algos::Algorithm;
-use crate::sinks::{QualityFilterSink, SizeFilterSink, WriterSink};
-use niffler::send;
-use paraseq::fastx;
+//! Safe FASTQ input/output orchestration with upfront input opening, same-file protection,
+//! transparent input decompression via `niffler`, parallel FASTQ parsing via `paraseq`,
+//! and explicit output stream finalization.
+
+use crate::cli::RunConfig;
+use crate::compression::{IO_BUFFER_SIZE, OutputWriter};
+use crate::primer::PrimerMatcher;
+use crate::processor::{AmpliconProcessor, SharedOutput, Stats};
+use anyhow::{Context, bail};
+use paraseq::fastq;
 use paraseq::prelude::*;
-use std::fs::File;
-use std::io::{BufReader, BufWriter, Write};
+use std::fs::{self, File};
+use std::io::{self, BufReader, Read, Write};
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
-// Buffer size matching deacon's optimized configuration
-// 8MB buffers for both input and output for maximum throughput
-const OUTPUT_BUFFER_SIZE: usize = 8 * 1024 * 1024; // 8MB buffer
+fn is_stdio(path: &Path) -> bool {
+    path.as_os_str() == "-"
+}
 
-/// Process FASTQ file with parallel primer trimming
-/// Automatically handles compressed (.gz, .zst, .xz, .bz2) and uncompressed FASTQ files via niffler
-#[allow(clippy::too_many_arguments)]
-pub fn process_fastq(
-    input_path: &str,
-    output_path: &str,
-    forward_primer: &str,
-    reverse_primer: &str,
-    search_length: usize,
-    algorithm: Algorithm,
-    error_rate: f64,
-    min_overlap: usize,
-    compression: OutputCompression,
-    threads: usize,
-    min_length: Option<usize>,
-    max_length: Option<usize>,
-    min_average_quality: Option<f64>,
-) -> anyhow::Result<()> {
-    // Create output directory if it doesn't exist
-    if let Some(parent) = Path::new(output_path).parent() {
-        std::fs::create_dir_all(parent)?;
+/// Refuse to overwrite the input file if `-i` and `-o` refer to the same underlying file.
+fn ensure_distinct_files(input: &Path, output: &Path) -> anyhow::Result<()> {
+    if is_stdio(input) || is_stdio(output) || !output.exists() {
+        return Ok(());
     }
 
-    // Open output FASTQ file with 8MB buffer and wrap with the requested compression codec.
-    let output_file = File::create(output_path)?;
-    let buffered = BufWriter::with_capacity(OUTPUT_BUFFER_SIZE, output_file);
-    let output: Box<dyn Write + Send> = send::get_writer(
-        Box::new(buffered),
-        compression.to_format(),
-        compression.default_level(),
-    )?;
-
-    let primers = PrimerSet::new(forward_primer, reverse_primer);
-
-    // Build Myers matchers once if using Myers algorithm
-    let myers_patterns = if matches!(algorithm, Algorithm::Myers) {
-        eprintln!("🔧 Pre-building Myers pattern matchers for 4 primer variants...");
-        Some(MyersPatternSet::new(&primers))
-    } else {
-        None
-    };
-
-    // Build expanded primer set once if using BNDM algorithm
-    let expanded_primers = if matches!(algorithm, Algorithm::Bndm | Algorithm::Hamming) {
-        eprintln!("🔧 Pre-expanding degenerate primers for BNDM...");
-        Some(ExpandedPrimerSet::new(&primers))
-    } else {
-        None
-    };
-
-    // print the expanded primers if they are not none
-    if let Some(ref expanded_primers) = expanded_primers {
-        eprintln!("Expanded primers: {:?}", expanded_primers);
-        eprintln!("Expanded primers forward: {:?}", expanded_primers.forward);
-        eprintln!("Expanded primers reverse: {:?}", expanded_primers.reverse);
-        eprintln!(
-            "Expanded primers forward_rc: {:?}",
-            expanded_primers.forward_rc
-        );
-        eprintln!(
-            "Expanded primers reverse_rc: {:?}",
-            expanded_primers.reverse_rc
+    if let (Ok(in_canon), Ok(out_canon)) = (fs::canonicalize(input), fs::canonicalize(output))
+        && in_canon == out_canon
+    {
+        bail!(
+            "Input and output resolve to the same file ({}); refusing to overwrite input",
+            in_canon.display()
         );
     }
 
-    // Build sink chain: size filter -> quality filter -> writer
-    let input_count = Arc::new(AtomicUsize::new(0));
-    let trimmed_count = Arc::new(AtomicUsize::new(0));
-    let quality_filtered_count = Arc::new(AtomicUsize::new(0));
-    let size_filtered_count = Arc::new(AtomicUsize::new(0));
-    let written_count = Arc::new(AtomicUsize::new(0));
-    let writer_sink = WriterSink::new(output, written_count.clone());
-    let quality_filter = QualityFilterSink::new(
-        writer_sink,
-        min_average_quality,
-        quality_filtered_count.clone(),
-    );
-    let sink_chain = SizeFilterSink::new(
-        quality_filter,
-        min_length,
-        max_length,
-        size_filtered_count.clone(),
-    );
-
-    // Create processor with pre-built caches and sink
-    let mut processor = AmpliconRecordProcessor::new(
-        sink_chain,
-        primers,
-        search_length,
-        algorithm,
-        error_rate,
-        min_overlap,
-        myers_patterns,
-        expanded_primers,
-        input_count.clone(),
-        trimmed_count.clone(),
-    )?;
-
-    // Use niffler for automatic compression detection (gzip, zstd, xz, bzip2)
-    let input_file = File::open(input_path)?;
-    // Cast to Box<dyn Read + Send> for parallel processing compatibility
-    let input_boxed: Box<dyn std::io::Read + Send> = Box::new(input_file);
-    let (decompressed_reader, _format) = niffler::send::get_reader(input_boxed)?;
-    let buffered = BufReader::with_capacity(OUTPUT_BUFFER_SIZE, decompressed_reader);
-    let reader = fastx::Reader::new(buffered)?;
-    reader.process_parallel(&mut processor, threads)?;
-
-    // QC summary - show reads that passed each step
-    // Order: SizeFilter -> QualityFilter -> Writer
-    let input = input_count.load(Ordering::Relaxed);
-    let post_trim = trimmed_count.load(Ordering::Relaxed);
-    let size_filtered = size_filtered_count.load(Ordering::Relaxed);
-    let quality_filtered = quality_filtered_count.load(Ordering::Relaxed);
-    let written = written_count.load(Ordering::Relaxed);
-
-    // Size filtering happens first
-    let post_size = post_trim.saturating_sub(size_filtered);
-    // Quality filtering happens second (on reads that passed size filter)
-    let post_quality = post_size.saturating_sub(quality_filtered);
-
-    eprintln!(
-        "QC — reads: input={}, post-trim={}, post-size={}, post-quality={}, written={}",
-        input, post_trim, post_size, post_quality, written
-    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(in_meta), Ok(out_meta)) = (fs::metadata(input), fs::metadata(output))
+            && in_meta.dev() == out_meta.dev()
+            && in_meta.ino() == out_meta.ino()
+        {
+            bail!(
+                "Input ({}) and output ({}) point to the same file; refusing to overwrite input",
+                input.display(),
+                output.display()
+            );
+        }
+    }
 
     Ok(())
+}
+
+/// Open and transparently decompress the input stream (file or `-` stdin).
+///
+/// Regular empty files (0 bytes) bypass `niffler`'s 5-byte magic-header check and
+/// yield an empty reader cleanly.
+fn open_input_reader(input: &Path) -> anyhow::Result<Box<dyn Read + Send>> {
+    if is_stdio(input) {
+        let buffered = BufReader::with_capacity(IO_BUFFER_SIZE, io::stdin());
+        let (decompressed, _format) = niffler::send::get_reader(Box::new(buffered))
+            .context("Failed to initialize input stream from stdin")?;
+        return Ok(decompressed);
+    }
+
+    let file = File::open(input)
+        .with_context(|| format!("Failed to open input FASTQ '{}'", input.display()))?;
+    if file.metadata().map(|m| m.len() == 0).unwrap_or(false) {
+        return Ok(Box::new(io::empty()));
+    }
+
+    let buffered = BufReader::with_capacity(IO_BUFFER_SIZE, file);
+    let (decompressed, _format) =
+        niffler::send::get_reader(Box::new(buffered)).with_context(|| {
+            format!(
+                "Failed to detect compression format for input FASTQ '{}'",
+                input.display()
+            )
+        })?;
+    Ok(decompressed)
+}
+
+/// Create the output stream (file or `-` stdout), creating parent directories if needed.
+fn open_output_writer(cfg: &RunConfig) -> anyhow::Result<OutputWriter> {
+    let raw_writer: Box<dyn Write + Send> = if is_stdio(&cfg.output) {
+        Box::new(io::stdout())
+    } else {
+        if let Some(parent) = cfg.output.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).with_context(|| {
+                format!("Failed to create output directory '{}'", parent.display())
+            })?;
+        }
+        let file = File::create(&cfg.output)
+            .with_context(|| format!("Failed to create output FASTQ '{}'", cfg.output.display()))?;
+        Box::new(file)
+    };
+
+    OutputWriter::new(raw_writer, cfg.compression, cfg.threads).with_context(|| {
+        format!(
+            "Failed to initialize {} encoder for '{}'",
+            cfg.compression,
+            cfg.output.display()
+        )
+    })
+}
+
+/// Process a FASTQ stream with parallel Sassy primer trimming, filtering, and compression.
+pub fn process_fastq(cfg: &RunConfig) -> anyhow::Result<Stats> {
+    // 1. Open and validate input BEFORE touching any output path or directory.
+    let decompressed = open_input_reader(&cfg.input)?;
+
+    // 2. Refuse to truncate input if `-i` and `-o` point to the same file.
+    ensure_distinct_files(&cfg.input, &cfg.output)?;
+
+    // 3. Open output encoder only after input is ready.
+    let output_writer = open_output_writer(cfg)?;
+    let shared = Arc::new(Mutex::new(SharedOutput::new(output_writer)));
+
+    // 4. Run parallel FASTQ parsing & trimming.
+    let matcher = PrimerMatcher::new(cfg.primers.clone(), cfg.search);
+    let mut processor = AmpliconProcessor::new(matcher, cfg.filter, Arc::clone(&shared));
+
+    let mut reader = fastq::Reader::new(decompressed);
+    let source_name = if is_stdio(&cfg.input) {
+        "<stdin>".to_string()
+    } else {
+        cfg.input.display().to_string()
+    };
+    reader.set_source_name(source_name);
+
+    let process_res = reader
+        .process_parallel(&mut processor, cfg.threads)
+        .with_context(|| format!("Error while processing FASTQ '{}'", cfg.input.display()));
+
+    // Drop processor so `shared` has a unique owner before finalizing the encoder.
+    drop(processor);
+
+    let shared_state = Arc::try_unwrap(shared)
+        .map_err(|_| {
+            anyhow::anyhow!("Internal error: output writer still shared after processing")
+        })?
+        .into_inner()
+        .map_err(|_| anyhow::anyhow!("Output writer lock was poisoned"))?;
+
+    // Always call `finish()` explicitly (prevents `ParCompress::drop` from panicking on error).
+    let finish_res = shared_state.writer.finish().with_context(|| {
+        format!(
+            "Failed to finalize compressed output '{}'",
+            cfg.output.display()
+        )
+    });
+
+    process_res?;
+    finish_res?;
+
+    Ok(shared_state.stats)
 }

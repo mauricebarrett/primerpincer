@@ -10,7 +10,3 @@
 setup.sh
 
 example_data/cutadapt/ATCC-MSA1003-toy-example.fastq.gz
-
-# Node.js
-node_modules/
-package-lock.json
