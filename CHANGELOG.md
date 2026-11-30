@@ -1,3 +1,18 @@
+# Changelog
+
+All notable changes to `primerpincer` are documented here.
+
+## [0.9.0](https://github.com/mauricebarrett/primerpincer/compare/v0.8.0...v0.9.0) - 2026-11-30
+
+### Added
+
+- [**breaking**] upgrade to sassy 0.3.1, lean codebase, add auto compression, and migrate to release-plz
+
+### Other
+
+- update README to specify lengths of marker gene regions for third-generation sequencing
+- update README to reflect new Paraseq documentation link for multi-threaded FASTQ processing
+- update README with new command-line options for compression, width, minimum and maximum sizes, and quality filtering
 # [0.8.0](https://github.com/mauricebarrett/primerpincer/compare/v0.7.0...v0.8.0) (2025-11-21)
 
 
