@@ -2,18 +2,30 @@
 authors = ["Maurice Barrett <mauricepatrickbarrett@gmail.com>"]
 channels = ["conda-forge", "bioconda"]
 name = "primerpincer"
-platforms = ["linux-64"]
-version = "0.8.0"
+platforms = ["linux-64", "linux-aarch64", "osx-arm64", "osx-64"]
 
 [tasks]
 build = "cargo build"
-start = "cargo run"
+build-native = { cmd = "cargo build --release --locked", env = { RUSTFLAGS = "-C target-cpu=native" } }
+test = "cargo test --locked"
+clippy = "cargo clippy --all-targets -- -D warnings"
+fmt = "cargo fmt --all -- --check"
+start = "cargo run --"
 
 [dependencies]
-rust = ">=1.90.0,<1.91"
+rust = ">=1.91.0,<2"
 compilers = ">=1.11.0,<2"
+
+[feature.dev.dependencies]
+commitizen = ">=4.10.0,<5"
+pre-commit = ">=4.4.0,<5"
+
+[feature.bench.dependencies]
 cutadapt = ">=5.2,<6"
 python = ">=3.12.12,<3.13"
 pigz = ">=2.8,<3"
-commitizen = ">=4.10.0,<5"
-pre-commit = ">=4.4.0,<5"
+
+[environments]
+default = { solve-group = "default" }
+dev = { features = ["dev"], solve-group = "default" }
+bench = { features = ["bench"], solve-group = "default" }

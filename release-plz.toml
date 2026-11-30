@@ -1,0 +1,10 @@
+[workspace]
+git_release_enable = true
+git_tag_enable = true
+git_tag_name = "v{{ version }}"
+pr_labels = ["release"]
+publish = true
+semver_check = false
+
+[changelog]
+header = "# Changelog\n\nAll notable changes to `primerpincer` are documented here.\n"
