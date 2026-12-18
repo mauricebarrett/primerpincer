@@ -1,7 +1,6 @@
 //! Output compression selection, extension inference, and explicit-finish writers.
 
 use bzip2::write::BzEncoder;
-use clap::ValueEnum;
 use flate2::write::GzEncoder;
 use gzp::{
     ZWriter,
@@ -16,26 +15,27 @@ use std::path::Path;
 /// Buffer capacity for file/stdout output streams (8 MiB).
 pub const IO_BUFFER_SIZE: usize = 8 * 1024 * 1024;
 
-/// CLI compression option for the output FASTQ stream.
-#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, ValueEnum)]
+/// Output compression option for the trimmed FASTA/FASTQ stream.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
 pub enum OutputCompression {
-    /// Infer format from the output file extension (.gz, .zst, .bz2, .xz); plain FASTQ otherwise or for stdout (-).
+    /// Infer format from the output file extension (.gz, .zst, .bz2, .xz); plain text otherwise or for stdout (-).
     #[default]
     Auto,
-    /// No compression; write plain text FASTQ.
-    #[value(alias = "plain", alias = "uncompressed")]
+    /// No compression; write plain text FASTA/FASTQ.
+    #[cfg_attr(feature = "cli", value(alias = "plain", alias = "uncompressed"))]
     None,
     /// Gzip compression (parallel zlib-rs when threads > 1).
-    #[value(alias = "gz")]
+    #[cfg_attr(feature = "cli", value(alias = "gz"))]
     Gzip,
     /// Bzip2 compression.
-    #[value(alias = "bz2", alias = "bzip")]
+    #[cfg_attr(feature = "cli", value(alias = "bz2", alias = "bzip"))]
     Bzip2,
     /// XZ / LZMA compression.
-    #[value(alias = "lzma")]
+    #[cfg_attr(feature = "cli", value(alias = "lzma"))]
     Xz,
     /// Zstandard compression (multithreaded when threads > 1).
-    #[value(alias = "zst")]
+    #[cfg_attr(feature = "cli", value(alias = "zst"))]
     Zstd,
 }
 

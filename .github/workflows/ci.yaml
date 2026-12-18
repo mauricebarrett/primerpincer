@@ -63,10 +63,16 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Run Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo clippy --no-default-features --features scalar --all-targets -- -D warnings
+          cargo clippy --no-default-features --features scalar,io --all-targets -- -D warnings
 
       - name: Run tests
-        run: cargo test --locked
+        run: |
+          cargo test --locked
+          cargo test --locked --no-default-features --features scalar
+          cargo test --locked --no-default-features --features scalar,io
 
   security-audit:
     runs-on: ubuntu-latest

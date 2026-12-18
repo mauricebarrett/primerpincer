@@ -20,15 +20,16 @@ static ERROR_PROB_LUT: LazyLock<[f64; 256]> = LazyLock::new(|| {
 const QUALITY_EPSILON: f64 = 1.0 + 1e-12;
 
 /// Post-trim size and quality filtering thresholds.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct FilterConfig {
     pub min_len: Option<usize>,
     pub max_len: Option<usize>,
+    min_average_quality: Option<f64>,
     max_mean_error_prob: Option<f64>,
 }
 
 impl FilterConfig {
-    /// Construct a validated filter configuration.
+    /// Construct a filter configuration.
     ///
     /// A `min_average_quality` of `None` or `<= 0.0` disables quality scanning.
     pub fn new(
@@ -42,8 +43,30 @@ impl FilterConfig {
         Self {
             min_len,
             max_len,
+            min_average_quality,
             max_mean_error_prob,
         }
+    }
+
+    /// Configured minimum average Phred quality score, if set.
+    #[inline]
+    pub fn min_average_quality(&self) -> Option<f64> {
+        self.min_average_quality
+    }
+
+    /// Validate length bounds and quality threshold.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if let (Some(min), Some(max)) = (self.min_len, self.max_len)
+            && min > max
+        {
+            anyhow::bail!("--min-length ({min}) cannot be greater than --max-length ({max})");
+        }
+        if let Some(q) = self.min_average_quality
+            && (!q.is_finite() || !(0.0..=93.0).contains(&q))
+        {
+            anyhow::bail!("--min-average-quality must be a finite value in [0.0, 93.0], got {q}");
+        }
+        Ok(())
     }
 
     /// Inclusive length check after primer trimming.
@@ -71,7 +94,6 @@ impl FilterConfig {
 }
 
 /// Compute the mean Phred+33 quality score of a quality byte slice in error-probability space.
-#[cfg(test)]
 pub fn mean_phred_score(qual: &[u8]) -> f64 {
     if qual.is_empty() {
         return 0.0;

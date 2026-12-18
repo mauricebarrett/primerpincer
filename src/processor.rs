@@ -1,12 +1,29 @@
-//! Parallel FASTQ record processor with inline filtering, zero-`unsafe` byte handling,
+//! Parallel FASTA/FASTQ record processor with inline filtering, zero-`unsafe` byte handling,
 //! reusable per-worker scratch buffers, and batch-merged statistics.
 
 use crate::compression::OutputWriter;
 use crate::filter::FilterConfig;
 use crate::primer::{PrimerMatcher, reverse_complement_into};
 use paraseq::prelude::*;
+use std::fmt;
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex};
+
+/// Biological sequence format detected from the input stream.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum SeqFormat {
+    Fasta,
+    Fastq,
+}
+
+impl fmt::Display for SeqFormat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SeqFormat::Fasta => f.write_str("FASTA"),
+            SeqFormat::Fastq => f.write_str("FASTQ"),
+        }
+    }
+}
 
 /// Aggregate QC counters across all processed reads.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -39,13 +56,13 @@ impl Stats {
 }
 
 /// Shared output writer and merged stats protected by a single batch-level mutex.
-pub struct SharedOutput {
-    pub writer: OutputWriter,
+pub struct SharedOutput<W: Write + Send = OutputWriter> {
+    pub writer: W,
     pub stats: Stats,
 }
 
-impl SharedOutput {
-    pub fn new(writer: OutputWriter) -> Self {
+impl<W: Write + Send> SharedOutput<W> {
+    pub fn new(writer: W) -> Self {
         Self {
             writer,
             stats: Stats::default(),
@@ -53,22 +70,22 @@ impl SharedOutput {
     }
 }
 
-/// Per-worker FASTQ amplicon processor implementing `paraseq::ParallelProcessor`.
-pub struct AmpliconProcessor {
+/// Per-worker FASTA/FASTQ amplicon processor implementing `paraseq::ParallelProcessor`.
+pub struct AmpliconProcessor<W: Write + Send = OutputWriter> {
     matcher: PrimerMatcher,
     filter: FilterConfig,
-    shared: Arc<Mutex<SharedOutput>>,
+    shared: Arc<Mutex<SharedOutput<W>>>,
     local_buf: Vec<u8>,
     rc_seq: Vec<u8>,
     rc_qual: Vec<u8>,
     local_stats: Stats,
 }
 
-impl AmpliconProcessor {
+impl<W: Write + Send> AmpliconProcessor<W> {
     pub fn new(
         matcher: PrimerMatcher,
         filter: FilterConfig,
-        shared: Arc<Mutex<SharedOutput>>,
+        shared: Arc<Mutex<SharedOutput<W>>>,
     ) -> Self {
         Self {
             matcher,
@@ -83,6 +100,16 @@ impl AmpliconProcessor {
 }
 
 #[inline]
+fn append_fasta_record(buf: &mut Vec<u8>, id: &[u8], seq: &[u8]) {
+    buf.reserve(id.len() + seq.len() + 3);
+    buf.push(b'>');
+    buf.extend_from_slice(id);
+    buf.push(b'\n');
+    buf.extend_from_slice(seq);
+    buf.push(b'\n');
+}
+
+#[inline]
 fn append_fastq_record(buf: &mut Vec<u8>, id: &[u8], seq: &[u8], qual: &[u8]) {
     buf.reserve(id.len() + seq.len() + qual.len() + 6);
     buf.push(b'@');
@@ -94,7 +121,7 @@ fn append_fastq_record(buf: &mut Vec<u8>, id: &[u8], seq: &[u8], qual: &[u8]) {
     buf.push(b'\n');
 }
 
-impl Clone for AmpliconProcessor {
+impl<W: Write + Send> Clone for AmpliconProcessor<W> {
     /// Each cloned worker starts with fresh empty local buffers and zeroed counters,
     /// preventing accidental duplicate writes or double-counted stats.
     fn clone(&self) -> Self {
@@ -110,22 +137,28 @@ impl Clone for AmpliconProcessor {
     }
 }
 
-impl<R: Record> ParallelProcessor<R> for AmpliconProcessor {
+impl<R: Record, W: Write + Send> ParallelProcessor<R> for AmpliconProcessor<W> {
     fn process_record(&mut self, record: R) -> paraseq::Result<()> {
         self.local_stats.input += 1;
 
         let seq = record.seq();
-        let qual = record.qual().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "Missing FASTQ quality scores")
-        })?;
-        if seq.len() != qual.len() {
+        let qual = record.qual();
+        if let Some(q) = qual {
+            if seq.len() != q.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "FASTQ sequence length ({}) does not match quality length ({})",
+                        seq.len(),
+                        q.len()
+                    ),
+                )
+                .into());
+            }
+        } else if self.filter.min_average_quality().is_some() {
             return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "FASTQ sequence length ({}) does not match quality length ({})",
-                    seq.len(),
-                    qual.len()
-                ),
+                io::ErrorKind::InvalidInput,
+                "--min-average-quality cannot be used with FASTA input (FASTA records have no quality scores)",
             )
             .into());
         }
@@ -146,25 +179,39 @@ impl<R: Record> ParallelProcessor<R> for AmpliconProcessor {
         }
 
         let trimmed_seq = &seq[region.start..region.end];
-        let trimmed_qual = &qual[region.start..region.end];
-
-        // Mean error probability is invariant to reversing quality order,
-        // so filter before doing any RC work!
-        if !self.filter.passes_quality(trimmed_qual) {
-            self.local_stats.quality_filtered += 1;
-            return Ok(());
-        }
-
         let id = record.id();
-        if region.reverse_complement {
-            self.local_stats.rc_oriented += 1;
-            reverse_complement_into(trimmed_seq, &mut self.rc_seq);
-            self.rc_qual.clear();
-            self.rc_qual.reserve(trimmed_qual.len());
-            self.rc_qual.extend(trimmed_qual.iter().rev().copied());
-            append_fastq_record(&mut self.local_buf, id, &self.rc_seq, &self.rc_qual);
-        } else {
-            append_fastq_record(&mut self.local_buf, id, trimmed_seq, trimmed_qual);
+
+        match qual {
+            Some(q) => {
+                let trimmed_qual = &q[region.start..region.end];
+
+                // Mean error probability is invariant to reversing quality order,
+                // so filter before doing any RC work!
+                if !self.filter.passes_quality(trimmed_qual) {
+                    self.local_stats.quality_filtered += 1;
+                    return Ok(());
+                }
+
+                if region.reverse_complement {
+                    self.local_stats.rc_oriented += 1;
+                    reverse_complement_into(trimmed_seq, &mut self.rc_seq);
+                    self.rc_qual.clear();
+                    self.rc_qual.reserve(trimmed_qual.len());
+                    self.rc_qual.extend(trimmed_qual.iter().rev().copied());
+                    append_fastq_record(&mut self.local_buf, id, &self.rc_seq, &self.rc_qual);
+                } else {
+                    append_fastq_record(&mut self.local_buf, id, trimmed_seq, trimmed_qual);
+                }
+            }
+            None => {
+                if region.reverse_complement {
+                    self.local_stats.rc_oriented += 1;
+                    reverse_complement_into(trimmed_seq, &mut self.rc_seq);
+                    append_fasta_record(&mut self.local_buf, id, &self.rc_seq);
+                } else {
+                    append_fasta_record(&mut self.local_buf, id, trimmed_seq);
+                }
+            }
         }
 
         self.local_stats.written += 1;

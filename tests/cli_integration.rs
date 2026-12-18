@@ -41,6 +41,22 @@ fn parse_fastq_map(content: &str) -> BTreeMap<String, (String, String)> {
     map
 }
 
+fn parse_fasta_map(content: &str) -> BTreeMap<String, String> {
+    let lines: Vec<&str> = content.lines().collect();
+    let (chunks, remainder) = lines.as_chunks::<2>();
+    assert!(
+        remainder.is_empty(),
+        "single-line FASTA line count must be divisible by 2"
+    );
+    let mut map = BTreeMap::new();
+    for [header, seq] in chunks {
+        assert!(header.starts_with('>'), "missing > header: {header}");
+        assert!(!seq.is_empty(), "empty sequence on {header}");
+        map.insert((*header).to_string(), (*seq).to_string());
+    }
+    map
+}
+
 #[test]
 fn end_to_end_auto_compression_all_codecs_and_thread_consistency() {
     let dir = tempdir().unwrap();
@@ -315,19 +331,20 @@ fn missing_input_fails_with_context_and_creates_no_output_or_dirs() {
 }
 
 #[test]
-fn rejects_fasta_input_and_handles_empty_fastq() {
+fn rejects_invalid_and_corrupt_inputs_and_handles_empty_streams() {
     let dir = tempdir().unwrap();
 
-    // FASTA input should fail cleanly
-    let fasta = dir.path().join("bad.fasta");
-    fs::write(&fasta, ">seq1\nACGTACGTACGTACGT\n").unwrap();
-    let out_fasta = dir.path().join("out_fasta.fastq");
+    // Non-FASTX plain text must fail cleanly without creating output directories
+    let bad_text = dir.path().join("bad.txt");
+    fs::write(&bad_text, "not a fasta or fastq file\n").unwrap();
+    let bad_out_dir = dir.path().join("bad_out_dir");
+    let bad_out = bad_out_dir.join("out.fastq");
     let res = Command::new(BIN)
         .args([
             "-i",
-            fasta.to_str().unwrap(),
+            bad_text.to_str().unwrap(),
             "-o",
-            out_fasta.to_str().unwrap(),
+            bad_out.to_str().unwrap(),
             "-f",
             "ACGT",
             "-r",
@@ -335,9 +352,37 @@ fn rejects_fasta_input_and_handles_empty_fastq() {
         ])
         .output()
         .unwrap();
-    assert!(!res.status.success(), "FASTA input must be rejected");
+    assert!(!res.status.success(), "non-FASTX input must be rejected");
+    assert!(
+        !bad_out_dir.exists(),
+        "output directory must not be created for invalid non-FASTX input"
+    );
 
-    // Empty 0-byte FASTQ produces valid empty output
+    // Truncated / corrupt gzip must fail instead of being treated as empty
+    let corrupt_gz = dir.path().join("corrupt.fastq.gz");
+    fs::write(&corrupt_gz, [0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00]).unwrap();
+    let corrupt_out_dir = dir.path().join("corrupt_out_dir");
+    let corrupt_out = corrupt_out_dir.join("out.fastq");
+    let res = Command::new(BIN)
+        .args([
+            "-i",
+            corrupt_gz.to_str().unwrap(),
+            "-o",
+            corrupt_out.to_str().unwrap(),
+            "-f",
+            "ACGT",
+            "-r",
+            "ACGT",
+        ])
+        .output()
+        .unwrap();
+    assert!(!res.status.success(), "corrupt gzip must be rejected");
+    assert!(
+        !corrupt_out_dir.exists(),
+        "output directory must not be created for corrupt gzip input"
+    );
+
+    // Empty 0-byte file produces valid empty gzip output
     let empty = dir.path().join("empty.fastq");
     fs::write(&empty, b"").unwrap();
     let out_empty = dir.path().join("out_empty.fastq.gz");
@@ -359,11 +404,57 @@ fn rejects_fasta_input_and_handles_empty_fastq() {
         "empty input failed: {}",
         String::from_utf8_lossy(&res.stderr)
     );
-    // Valid empty gzip file decompresses to empty string
     let mut decoder = flate2::read::GzDecoder::new(fs::File::open(&out_empty).unwrap());
     let mut decoded = String::new();
     decoder.read_to_string(&mut decoded).unwrap();
     assert!(decoded.is_empty());
+
+    // Valid empty .gz file (decompresses to 0 bytes) also succeeds
+    let empty_gz = dir.path().join("empty.fasta.gz");
+    {
+        let enc = flate2::write::GzEncoder::new(
+            fs::File::create(&empty_gz).unwrap(),
+            flate2::Compression::fast(),
+        );
+        enc.finish().unwrap();
+    }
+    let out_empty_gz = dir.path().join("out_empty.fasta");
+    let res = Command::new(BIN)
+        .args([
+            "-i",
+            empty_gz.to_str().unwrap(),
+            "-o",
+            out_empty_gz.to_str().unwrap(),
+            "-f",
+            "ACGT",
+            "-r",
+            "ACGT",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        res.status.success(),
+        "empty gz input failed: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    assert!(fs::read_to_string(&out_empty_gz).unwrap().is_empty());
+
+    // Empty stdin produces empty stdout cleanly
+    let mut child = Command::new(BIN)
+        .args(["-i", "-", "-o", "-", "-f", "ACGT", "-r", "ACGT", "--quiet"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdin.take());
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "empty stdin failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.stdout.is_empty());
 }
 
 #[test]
@@ -446,4 +537,177 @@ fn reverses_quality_scores_when_reverse_complementing_scenario2_reads() {
     let (seq, qual) = records.get("@rc_read").expect("expected trimmed rc_read");
     assert_eq!(seq, "GGGCCCAAATTT");
     assert_eq!(qual, "LKJIHGFEDCBA");
+}
+
+#[test]
+fn fasta_multiline_crlf_orientation_size_filter_codecs_and_piping() {
+    let dir = tempdir().unwrap();
+    let fwd = "AGAGTTTGATCATGGCTCAG"; // concrete 27F
+    let rev = "GGTTACCTTGTTACGACTT"; // concrete 1492R
+    let fwd_rc = "CTGAGCCATGATCAAACTCT";
+    let rev_rc = "AAGTCGTAACAAGGTAACC";
+
+    let amp_fwd = "AAACCCGGGTTT".repeat(5); // 60 bp
+    let amp_rev_strand = "TTTAAAGGGCCC".repeat(5); // 60 bp -> RC = GGGCCCTTTAAA * 5
+    let expected_rc = "GGGCCCTTTAAA".repeat(5);
+    let short_amp = "ACGTACGT"; // 8 bp (filtered by -m 20)
+
+    // Mix single-line LF, multi-line CRLF wrapped reverse-strand, too-short, and unmatched records.
+    let wrapped_rev_seq = format!("{rev}{amp_rev_strand}{fwd_rc}");
+    let wrapped_rev_lines: String = wrapped_rev_seq
+        .as_bytes()
+        .chunks(20)
+        .map(|chunk| format!("{}\r\n", std::str::from_utf8(chunk).unwrap()))
+        .collect();
+
+    let fasta_input = format!(
+        ">fwd_1 sample=A\nTTTT{fwd}{amp_fwd}{rev_rc}AAAA\n\
+         >rev_2 sample=B\r\n{wrapped_rev_lines}\
+         >short_3\n{fwd}{short_amp}{rev_rc}\n\
+         >no_primers\nCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC\n"
+    );
+
+    let in_path = dir.path().join("reads.fasta");
+    fs::write(&in_path, &fasta_input).unwrap();
+
+    // Baseline single-threaded plain FASTA
+    let out_plain = dir.path().join("trimmed_t1.fa");
+    let out = Command::new(BIN)
+        .args([
+            "-i",
+            in_path.to_str().unwrap(),
+            "-o",
+            out_plain.to_str().unwrap(),
+            "-f",
+            FWD_27F,
+            "-r",
+            REV_1492R,
+            "-m",
+            "20",
+            "-M",
+            "100",
+            "-t",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "FASTA t1 run failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let baseline = parse_fasta_map(&fs::read_to_string(&out_plain).unwrap());
+    assert_eq!(baseline.len(), 2);
+    assert_eq!(baseline.get(">fwd_1 sample=A").unwrap(), &amp_fwd);
+    assert_eq!(baseline.get(">rev_2 sample=B").unwrap(), &expected_rc);
+
+    // Multi-threaded auto-compression across all compressed FASTA extensions
+    for ext in ["fasta.gz", "fa.zst", "fna.bz2", "fasta.xz"] {
+        let out_path = dir.path().join(format!("trimmed_t4.{ext}"));
+        let res = Command::new(BIN)
+            .args([
+                "-i",
+                in_path.to_str().unwrap(),
+                "-o",
+                out_path.to_str().unwrap(),
+                "-f",
+                FWD_27F,
+                "-r",
+                REV_1492R,
+                "-m",
+                "20",
+                "-M",
+                "100",
+                "-t",
+                "4",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            res.status.success(),
+            "FASTA run failed for {ext}: {}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+        assert_eq!(
+            parse_fasta_map(&decompress_file(&out_path)),
+            baseline,
+            "FASTA codec round-trip mismatch for {ext}"
+        );
+    }
+
+    // Compressed FASTA piped through stdin -> plain FASTA on stdout with --quiet
+    let gz_bytes = fs::read(dir.path().join("trimmed_t4.fasta.gz")).unwrap();
+    // Re-compress original input to test compressed FASTA stdin
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    encoder.write_all(fasta_input.as_bytes()).unwrap();
+    let compressed_in = encoder.finish().unwrap();
+    assert!(!gz_bytes.is_empty());
+
+    let mut child = Command::new(BIN)
+        .args([
+            "-i", "-", "-o", "-", "-f", FWD_27F, "-r", REV_1492R, "-m", "20", "-M", "100", "-t",
+            "2", "--quiet",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let feeder = std::thread::spawn(move || {
+        stdin.write_all(&compressed_in).unwrap();
+    });
+    let pipe_out = child.wait_with_output().unwrap();
+    feeder.join().unwrap();
+    assert!(
+        pipe_out.status.success(),
+        "FASTA stdin/stdout failed: {}",
+        String::from_utf8_lossy(&pipe_out.stderr)
+    );
+    assert!(pipe_out.stderr.is_empty());
+    assert_eq!(
+        parse_fasta_map(&String::from_utf8(pipe_out.stdout).unwrap()),
+        baseline
+    );
+}
+
+#[test]
+fn fasta_rejects_quality_filter_before_creating_output() {
+    let dir = tempdir().unwrap();
+    let fasta = dir.path().join("reads.fasta");
+    fs::write(
+        &fasta,
+        ">seq1\nAGAGTTTGATCATGGCTCAGACGTAAGTCGTAACAAGGTAACC\n",
+    )
+    .unwrap();
+
+    for q in ["20", "0"] {
+        let out_dir = dir.path().join(format!("should_not_exist_q{q}"));
+        let out_file = out_dir.join("out.fasta");
+        let res = Command::new(BIN)
+            .args([
+                "-i",
+                fasta.to_str().unwrap(),
+                "-o",
+                out_file.to_str().unwrap(),
+                "-f",
+                FWD_27F,
+                "-r",
+                REV_1492R,
+                "-q",
+                q,
+            ])
+            .output()
+            .unwrap();
+        assert!(!res.status.success(), "FASTA with -q {q} must fail");
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        assert!(
+            stderr.contains("FASTA") && stderr.contains("--min-average-quality"),
+            "expected clear FASTA quality error for -q {q}, got: {stderr}"
+        );
+        assert!(
+            !out_dir.exists(),
+            "output directory must not be created when FASTA + -q {q} fails"
+        );
+    }
 }
