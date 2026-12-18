@@ -1,10 +1,9 @@
 //! Command-line interface definition and upfront argument validation.
 
-use crate::compression::{OutputCompression, ResolvedCompression};
-use crate::filter::FilterConfig;
-use crate::primer::{DEFAULT_MAX_N_FRAC, PrimerSet, SearchConfig};
-use anyhow::bail;
 use clap::Parser;
+use primerpincer::{
+    DEFAULT_MAX_N_FRAC, FilterConfig, OutputCompression, PipelineConfig, PrimerSet, SearchConfig,
+};
 use std::path::PathBuf;
 
 /// PrimerPincer — rapid identification and removal of paired primers from long-read amplicons.
@@ -16,11 +15,11 @@ use std::path::PathBuf;
     long_about = None
 )]
 pub struct Cli {
-    /// Input FASTQ file (supports .gz, .zst, .bz2, .xz, plain FASTQ, or '-' for stdin)
+    /// Input FASTA/FASTQ file (supports .gz, .zst, .bz2, .xz, plain text, or '-' for stdin)
     #[arg(short = 'i', long = "input", value_name = "FILE", required = true)]
     pub input: PathBuf,
 
-    /// Output FASTQ file (use '-' for stdout)
+    /// Output FASTA/FASTQ file (matches input format; use '-' for stdout)
     #[arg(short = 'o', long = "output", value_name = "FILE", required = true)]
     pub output: PathBuf,
 
@@ -90,7 +89,7 @@ pub struct Cli {
     #[arg(short = 'M', long = "max-length", value_name = "INT")]
     pub max_length: Option<usize>,
 
-    /// Minimum average Phred quality score after trimming (0.0 to 93.0)
+    /// Minimum average Phred quality score after trimming (0.0 to 93.0; FASTQ only)
     #[arg(short = 'q', long = "min-average-quality", value_name = "FLOAT")]
     pub min_average_quality: Option<f64>,
 
@@ -102,15 +101,8 @@ pub struct Cli {
 /// Validated runtime configuration derived from [`Cli`].
 #[derive(Debug, Clone)]
 pub struct RunConfig {
-    pub input: PathBuf,
-    pub output: PathBuf,
-    pub primers: PrimerSet,
-    pub search: SearchConfig,
-    pub filter: FilterConfig,
-    pub min_average_quality: Option<f64>,
-    pub threads: usize,
+    pub pipeline: PipelineConfig,
     pub requested_compression: OutputCompression,
-    pub compression: ResolvedCompression,
     pub quiet: bool,
 }
 
@@ -118,45 +110,9 @@ impl TryFrom<Cli> for RunConfig {
     type Error = anyhow::Error;
 
     fn try_from(cli: Cli) -> anyhow::Result<Self> {
-        if !cli.error_rate.is_finite() || cli.error_rate < 0.0 || cli.error_rate >= 1.0 {
-            if cli.error_rate >= 1.0 {
-                bail!(
-                    "--error-rate must be in [0.0, 1.0), got {} (pass a fraction like 0.15, not a percentage)",
-                    cli.error_rate
-                );
-            }
-            bail!(
-                "--error-rate must be a finite number in [0.0, 1.0), got {}",
-                cli.error_rate
-            );
-        }
-
-        if cli.window_size == 0 {
-            bail!("--window-size must be at least 1");
-        }
-        if cli.overlap == 0 {
-            bail!("--overlap must be at least 1");
-        }
-        if cli.threads == 0 {
-            bail!("--threads must be at least 1");
-        }
-
-        if let (Some(min), Some(max)) = (cli.min_length, cli.max_length)
-            && min > max
-        {
-            bail!("--min-length ({min}) cannot be greater than --max-length ({max})");
-        }
-
-        if let Some(q) = cli.min_average_quality
-            && (!q.is_finite() || !(0.0..=93.0).contains(&q))
-        {
-            bail!("--min-average-quality must be a finite value in [0.0, 93.0], got {q}");
-        }
-
         let primers = PrimerSet::new(&cli.forward_primer, &cli.reverse_primer)?;
         let compression = cli.compression.resolve(&cli.output);
-
-        Ok(Self {
+        let pipeline = PipelineConfig {
             input: cli.input,
             output: cli.output,
             primers,
@@ -167,10 +123,14 @@ impl TryFrom<Cli> for RunConfig {
                 max_n_frac: DEFAULT_MAX_N_FRAC,
             },
             filter: FilterConfig::new(cli.min_length, cli.max_length, cli.min_average_quality),
-            min_average_quality: cli.min_average_quality,
             threads: cli.threads,
-            requested_compression: cli.compression,
             compression,
+        };
+        pipeline.validate()?;
+
+        Ok(Self {
+            pipeline,
+            requested_compression: cli.compression,
             quiet: cli.quiet,
         })
     }
@@ -179,6 +139,7 @@ impl TryFrom<Cli> for RunConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use primerpincer::ResolvedCompression;
 
     fn valid_cli() -> Cli {
         Cli {
@@ -201,7 +162,7 @@ mod tests {
     #[test]
     fn valid_config_parses_and_resolves_auto_compression() {
         let cfg = RunConfig::try_from(valid_cli()).unwrap();
-        assert_eq!(cfg.compression, ResolvedCompression::Gzip);
+        assert_eq!(cfg.pipeline.compression, ResolvedCompression::Gzip);
     }
 
     #[test]

@@ -1,14 +1,8 @@
 mod cli;
-mod compression;
-mod filter;
-mod io;
-mod primer;
-mod processor;
 
 use clap::Parser;
 use cli::{Cli, RunConfig};
-use compression::OutputCompression;
-use io::process_fastq;
+use primerpincer::{OutputCompression, process_fastx};
 use std::path::Path;
 
 fn display_path(path: &Path, stdio_label: &str) -> String {
@@ -26,6 +20,7 @@ fn format_opt<T: ToString>(val: Option<T>) -> String {
 fn main() -> anyhow::Result<()> {
     let args = Cli::parse();
     let cfg = RunConfig::try_from(args)?;
+    let pipeline = &cfg.pipeline;
 
     if !cfg.quiet {
         eprintln!(
@@ -39,35 +34,38 @@ fn main() -> anyhow::Result<()> {
         );
 
         let compression_label = if cfg.requested_compression == OutputCompression::Auto {
-            format!("{} (auto)", cfg.compression)
+            format!("{} (auto)", pipeline.compression)
         } else {
-            cfg.compression.to_string()
+            pipeline.compression.to_string()
         };
 
-        eprintln!("Input FASTQ: {}", display_path(&cfg.input, "<stdin>"));
-        eprintln!("Output FASTQ: {}", display_path(&cfg.output, "<stdout>"));
+        eprintln!("Input: {}", display_path(&pipeline.input, "<stdin>"));
+        eprintln!("Output: {}", display_path(&pipeline.output, "<stdout>"));
         eprintln!(
             "Forward primer: {}",
-            String::from_utf8_lossy(&cfg.primers.forward)
+            String::from_utf8_lossy(&pipeline.primers.forward)
         );
         eprintln!(
             "Reverse primer: {}",
-            String::from_utf8_lossy(&cfg.primers.reverse)
+            String::from_utf8_lossy(&pipeline.primers.reverse)
         );
-        eprintln!("Maximum error rate: {:.1}%", cfg.search.error_rate * 100.0);
-        eprintln!("Window size: {}", cfg.search.window);
-        eprintln!("Minimum overlap: {}", cfg.search.min_overlap);
-        eprintln!("Threads: {}", cfg.threads);
+        eprintln!(
+            "Maximum error rate: {:.1}%",
+            pipeline.search.error_rate * 100.0
+        );
+        eprintln!("Window size: {}", pipeline.search.window);
+        eprintln!("Minimum overlap: {}", pipeline.search.min_overlap);
+        eprintln!("Threads: {}", pipeline.threads);
         eprintln!("Output compression: {compression_label}");
-        eprintln!("Min length: {}", format_opt(cfg.filter.min_len));
-        eprintln!("Max length: {}", format_opt(cfg.filter.max_len));
+        eprintln!("Min length: {}", format_opt(pipeline.filter.min_len));
+        eprintln!("Max length: {}", format_opt(pipeline.filter.max_len));
         eprintln!(
             "Min average quality: {}",
-            format_opt(cfg.min_average_quality)
+            format_opt(pipeline.filter.min_average_quality())
         );
     }
 
-    let stats = process_fastq(&cfg)?;
+    let stats = process_fastx(pipeline)?;
 
     if !cfg.quiet {
         let retained_pct = if stats.input > 0 {

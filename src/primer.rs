@@ -134,12 +134,54 @@ fn validate_primer(label: &str, seq: &str) -> anyhow::Result<Vec<u8>> {
 }
 
 /// Parameters controlling Sassy paired primer matching.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SearchConfig {
     pub error_rate: f64,
     pub window: usize,
     pub min_overlap: usize,
     pub max_n_frac: f32,
+}
+
+impl Default for SearchConfig {
+    fn default() -> Self {
+        Self {
+            error_rate: 0.15,
+            window: 100,
+            min_overlap: 6,
+            max_n_frac: DEFAULT_MAX_N_FRAC,
+        }
+    }
+}
+
+impl SearchConfig {
+    /// Validate search parameters before running primer matching.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if !self.error_rate.is_finite() || self.error_rate < 0.0 || self.error_rate >= 1.0 {
+            if self.error_rate >= 1.0 {
+                bail!(
+                    "--error-rate must be in [0.0, 1.0), got {} (pass a fraction like 0.15, not a percentage)",
+                    self.error_rate
+                );
+            }
+            bail!(
+                "--error-rate must be a finite number in [0.0, 1.0), got {}",
+                self.error_rate
+            );
+        }
+        if self.window == 0 {
+            bail!("--window-size must be at least 1");
+        }
+        if self.min_overlap == 0 {
+            bail!("--overlap must be at least 1");
+        }
+        if !self.max_n_frac.is_finite() || !(0.0..=1.0).contains(&self.max_n_frac) {
+            bail!(
+                "max_n_frac must be a finite value in [0.0, 1.0], got {}",
+                self.max_n_frac
+            );
+        }
+        Ok(())
+    }
 }
 
 /// Trimmed half-open coordinates `[start, end)` within a read and its orientation.

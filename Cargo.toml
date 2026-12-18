@@ -5,11 +5,11 @@ edition = "2024"
 rust-version = "1.91"
 license = "MIT"
 authors = ["Maurice Barrett <mauricepatrickbarrett@gmail.com>"]
-description = "A CLI primer trimming tool for long-read sequencing data"
+description = "Primer trimming CLI and library for long-read FASTQ/FASTA amplicon sequencing data"
 repository = "https://github.com/mauricebarrett/primerpincer"
 homepage = "https://github.com/mauricebarrett/primerpincer"
 documentation = "https://github.com/mauricebarrett/primerpincer"
-keywords = ["bioinformatics", "primers", "sequencing", "fastq", "microbiome"]
+keywords = ["bioinformatics", "primers", "fasta", "fastq", "microbiome"]
 categories = ["command-line-utilities", "science"]
 readme = "README.md"
 include = [
@@ -24,23 +24,47 @@ include = [
 [features]
 # Keep `cargo install primerpincer` compiling on baseline x86_64 without RUSTFLAGS;
 # native, x86-64-v3, and aarch64 builds still emit full AVX2 / AVX-512 / NEON SIMD.
-default = ["scalar"]
+default = ["scalar", "cli"]
 scalar = ["sassy/scalar"]
+io = [
+    "dep:bzip2",
+    "dep:flate2",
+    "dep:gzp",
+    "dep:liblzma",
+    "dep:niffler",
+    "dep:paraseq",
+    "dep:zstd",
+]
+cli = ["io", "dep:clap"]
 
 [dependencies]
 anyhow = "1.0.105"
-bzip2 = "0.6"
-clap = { version = "4.6", features = ["derive"] }
-flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
-gzp = { version = "2.0", default-features = false, features = ["deflate_rust"] }
-liblzma = "0.4"
-niffler = { version = "3.0.2", default-features = false, features = ["gz", "bz2", "lzma", "zstd"] }
-paraseq = { version = "0.6.3", default-features = false }
 sassy = { version = "0.3.1", default-features = false }
-zstd = { version = "0.14", features = ["zstdmt"] }
+
+# Optional: parallel FASTA/FASTQ I/O and multi-codec compression (`io` feature)
+bzip2 = { version = "0.6", optional = true }
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"], optional = true }
+gzp = { version = "2.0", default-features = false, features = ["deflate_rust"], optional = true }
+liblzma = { version = "0.4", optional = true }
+niffler = { version = "3.0.2", default-features = false, features = ["gz", "bz2", "lzma", "zstd"], optional = true }
+paraseq = { version = "0.6.3", default-features = false, optional = true }
+zstd = { version = "0.14", features = ["zstdmt"], optional = true }
+
+# Optional: CLI binary (`cli` feature)
+clap = { version = "4.6", features = ["derive"], optional = true }
 
 [dev-dependencies]
 tempfile = "3.27"
+
+[[bin]]
+name = "primerpincer"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[[test]]
+name = "cli_integration"
+path = "tests/cli_integration.rs"
+required-features = ["cli"]
 
 [profile.release]
 lto = true
