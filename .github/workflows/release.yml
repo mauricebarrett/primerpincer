@@ -4,6 +4,12 @@ on:
   push:
     branches:
       - main
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to build & upload binaries for (e.g. v0.9.1)"
+        required: true
+        type: string
 
 concurrency:
   group: release-plz-${{ github.ref }}
@@ -12,6 +18,7 @@ concurrency:
 jobs:
   release-pr:
     name: Release PR
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -34,6 +41,7 @@ jobs:
 
   release:
     name: Release
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -64,13 +72,13 @@ jobs:
         env:
           RELEASES_JSON: ${{ steps.release.outputs.releases }}
         run: |
-          TAG=$(jq -r '.[0].tag_name' <<< "$RELEASES_JSON")
+          TAG=$(jq -r '.[0].tag // empty' <<< "$RELEASES_JSON")
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
   build-binaries:
     name: Build binary (${{ matrix.target }})
     needs: release
-    if: needs.release.outputs.releases_created == 'true' && needs.release.outputs.tag != ''
+    if: ${{ always() && !cancelled() && ((github.event_name == 'workflow_dispatch' && inputs.tag != '') || (needs.release.result == 'success' && needs.release.outputs.releases_created == 'true' && needs.release.outputs.tag != '')) }}
     permissions:
       contents: write
     strategy:
@@ -94,7 +102,7 @@ jobs:
       - name: Checkout tagged release
         uses: actions/checkout@v4
         with:
-          ref: ${{ needs.release.outputs.tag }}
+          ref: ${{ inputs.tag || needs.release.outputs.tag }}
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -114,7 +122,7 @@ jobs:
 
       - name: Package tarball and SHA-256 checksum
         env:
-          TAG: ${{ needs.release.outputs.tag }}
+          TAG: ${{ inputs.tag || needs.release.outputs.tag }}
           TARGET: ${{ matrix.target }}
         run: |
           NAME="primerpincer-${TAG}-${TARGET}"
@@ -131,7 +139,7 @@ jobs:
       - name: Upload release assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ needs.release.outputs.tag }}
+          TAG: ${{ inputs.tag || needs.release.outputs.tag }}
           TARGET: ${{ matrix.target }}
         run: |
           NAME="primerpincer-${TAG}-${TARGET}"
