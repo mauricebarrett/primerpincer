@@ -2,6 +2,16 @@
 
 All notable changes to `primerpincer` are documented here.
 
+## [0.9.1](https://github.com/mauricebarrett/primerpincer/compare/v0.9.0...v0.9.1) - 2026-12-18
+
+### Added
+
+- add FASTA support and expose feature-gated library API
+
+### Other
+
+- Merge pull request #5 from mauricebarrett/refactor/lean-sassy-v0.3
+
 ## [0.9.0](https://github.com/mauricebarrett/primerpincer/compare/v0.8.0...v0.9.0) - 2026-11-30
 
 ### Added
