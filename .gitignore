@@ -10,3 +10,11 @@
 setup.sh
 
 example_data/cutadapt/ATCC-MSA1003-toy-example.fastq.gz
+
+
+# Manuscript
+paper/
+
+# Python bytecode
+__pycache__/
+*.py[cod]

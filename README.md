@@ -46,7 +46,7 @@ PrimerPincer scales cleanly to full-length 16S (~1.5 kb) and rRNA operon (~4.5�
 
 ### 🧬 IUPAC Aware & Orientation Normalization
 - Full support for all 15 ASCII IUPAC nucleotide codes (`A, C, G, T, R, Y, M, K, S, W, B, D, H, V, N`) in both primers and reads (case-insensitive)
-- Checks forward orientation first (`5' forward` + `3' reverse_rc`); if unmatched, checks reverse orientation (`5' reverse` + `3' forward_rc`) and outputs the reverse-complemented sequence (with reversed quality scores for FASTQ)
+- Evaluates forward (`5' forward` + `3' reverse_rc`) and reverse (`5' reverse` + `3' forward_rc`) orientations (fast-exiting on full-length `≤ 1`-edit forward hits and picking the lower-error strand otherwise) and reverse-complements reverse-strand reads (with reversed quality scores for FASTQ)
 - Reads without a valid paired primer match are discarded; when `-t > 1`, output record order across batches is non-deterministic
 
 ### 📏 Size & ✅ Quality Filtering
