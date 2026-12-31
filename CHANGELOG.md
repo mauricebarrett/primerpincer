@@ -2,6 +2,12 @@
 
 All notable changes to `primerpincer` are documented here.
 
+## [0.9.2](https://github.com/mauricebarrett/primerpincer/compare/v0.9.1...v0.9.2) - 2026-12-31
+
+### Fixed
+
+- compare both strand orientations and add benchmark suite
+
 ## [0.9.1](https://github.com/mauricebarrett/primerpincer/compare/v0.9.0...v0.9.1) - 2026-12-18
 
 ### Added
